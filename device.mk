@@ -16,5 +16,9 @@ PRODUCT_COPY_FILES += \
 DEVICE_PACKAGE_OVERLAYS += \
 	device/samsung/gts210wifi/overlay
 
+# OTA updates: the Updater app reads the list of builds from here
+PRODUCT_SYSTEM_PROPERTIES += \
+    lineage.updater.uri=https://raw.githubusercontent.com/rINanDO/gts210wifi-patches/main/LOS-23.2/ota/{device}.json
+
 # call the proprietary setup
 $(call inherit-product, vendor/samsung/gts210wifi/gts210wifi-vendor.mk)
