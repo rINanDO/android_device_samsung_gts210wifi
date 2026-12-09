@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     Copyright (C) 2026 The LineageOS Project
+
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- OTA updates: the list of builds. Set here and not with the
+         lineage.updater.uri property, whose values are limited to 91 bytes. -->
+    <string name="updater_server_url" translatable="false">https://raw.githubusercontent.com/rINanDO/gts210wifi-patches/main/LOS-24.0/ota/{device}.json</string>
+
+    <!-- The builds are published as GitHub releases of gts210wifi-patches,
+         which can also hold builds of other LineageOS versions, so "Recent
+         changes" opens the LineageOS 24.0 changelog, CHANGELOG.md, and
+         "View downloads" the latest release. -->
+    <string name="menu_changelog_url" translatable="false">https://github.com/rINanDO/gts210wifi-patches/blob/main/LOS-24.0/CHANGELOG.md</string>
+    <string name="menu_downloads_url" translatable="false">https://github.com/rINanDO/gts210wifi-patches/releases/latest</string>
+</resources>
