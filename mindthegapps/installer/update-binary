@@ -1,0 +1,176 @@
+#!/sbin/sh
+#
+# MindTheGapps installer for the Galaxy Tab S2 9.7 Wi-Fi (gts210wifi),
+# flashed from TWRP.
+#
+# MindTheGapps' own installer doesn't work on this tablet with its TWRP:
+# - it tests the zip with "unzip -t", which TWRP's BusyBox unzip can't do, and
+#   then reports "Package is corrupted";
+# - it doesn't find the system partition: TWRP's recovery.fstab lists the
+#   mount point first, and the partition is named SYSTEM, not system;
+# - it reads ro.bionic.arch, which TWRP doesn't set;
+# - Google Play services comes as an APEX module on EROFS, which the 3.10
+#   kernel can't mount, so Play services is missing, the Play Store doesn't
+#   start and Google's setup wizard can't finish.
+#
+# This zip holds only this script and a static fsck.erofs, and works with any
+# MindTheGapps release whose installer still has the lines changed below: it
+# unpacks the newest MindTheGapps-*-arm-*.zip in the zip's folder on /data,
+# unpacks the Play services APEX with fsck.erofs into a plain system app, and
+# runs MindTheGapps' own installer with the lines changed below. That
+# installer checks the free space on system itself, and leaves out its large
+# optional apps when they don't fit. The MindTheGapps zip is not changed.
+
+OUTFD=$2
+ZIPFILE=$3
+
+WORK=/data/local/gts210wifi-mindthegapps
+SYSTEM_DEV=/dev/block/bootdevice/by-name/SYSTEM
+
+ui_print() {
+    echo "ui_print $1" > /proc/self/fd/$OUTFD
+    echo "ui_print" > /proc/self/fd/$OUTFD
+}
+
+abort() {
+    ui_print "$1"
+    cd /
+    rm -rf $WORK
+    exit 1
+}
+
+ui_print "*********************************************"
+ui_print " MindTheGapps for Galaxy Tab S2 9.7 Wi-Fi"
+ui_print "*********************************************"
+
+mount /data 2>/dev/null
+[ -d /data/media ] || abort "! /data is not mounted"
+[ -b $SYSTEM_DEV ] || abort "! $SYSTEM_DEV not found; is this a gts210wifi?"
+
+# The newest MindTheGapps zip by name (version, then build date) in the given
+# folders; a sideloaded zip has no folder, so then the usual folders are
+# searched.
+find_gapps() {
+    local dir f best=
+    for dir in "$@"; do
+        [ -d "$dir" ] || continue
+        for f in "$dir"/MindTheGapps-*-arm-*.zip; do
+            [ -f "$f" ] || continue
+            best=$f     # the glob is sorted, so the last one is the newest
+        done
+        [ -n "$best" ] && break
+    done
+    echo "$best"
+}
+
+ZIPDIR=${ZIPFILE%/*}
+ui_print "- Looking for MindTheGapps-*-arm-*.zip in $ZIPDIR"
+GAPPS=$(find_gapps "$ZIPDIR")
+if [ -z "$GAPPS" ]; then
+    GAPPS=$(find_gapps /sdcard/Download /sdcard/ROMS /sdcard/ROMS/LOS-24.0 \
+        /data/media/0/Download /data/media/0/ROMS /data/media/0/ROMS/LOS-24.0)
+fi
+[ -n "$GAPPS" ] || abort "! No MindTheGapps-*-arm-*.zip found next to the zip"
+ui_print "- Using ${GAPPS##*/}"
+
+# Room to unpack: the package's uncompressed size plus a margin, twice for
+# the Play services APEX, which is unpacked next to its own image
+need=$(unzip -l "$GAPPS" 2>/dev/null | tail -n 1 | awk '{ print int($1 / 1024) * 2 + 51200 }')
+free=$(df -k /data | tail -n 1 | awk '{ print $(NF - 2) }')
+[ -n "$need" ] && [ -n "$free" ] || abort "! Unable to read ${GAPPS##*/}"
+[ "$free" -ge "$need" ] || abort "! Not enough free space on /data ($((need / 1024)) MB needed)"
+
+rm -rf $WORK
+mkdir -p $WORK/src || abort "! Unable to create $WORK"
+cd $WORK
+
+ui_print "- Unpacking (takes a minute)"
+unzip -o -q "$GAPPS" -d $WORK/src >&2 || abort "! Unable to unpack ${GAPPS##*/}"
+grep -q '^arch=arm$' $WORK/src/build.prop 2>/dev/null \
+    || abort "! Not a 32-bit arm package; this tablet needs MindTheGapps-*-arm-*.zip"
+
+# Google Play services comes as an APEX module whose payload is an EROFS
+# image. The tablet's kernel (3.10) has no EROFS, so Android can't mount it
+# and Play services is never installed. Unpack each APEX here with the static
+# fsck.erofs in this zip and install its apps and config files as plain
+# system files instead: an APEX's priv-app/<name>@<version>/<name>.apk
+# becomes product/priv-app/<name>/<name>.apk, and its etc/ goes to
+# product/etc/.
+FSCK=$WORK/fsck.erofs
+for apex in $WORK/src/system/product/apex/*.apex; do
+    [ -f "$apex" ] || continue
+    name=${apex##*/}
+    ui_print "- Converting ${name%.apex} (the kernel can't mount it)"
+    if [ ! -x $FSCK ]; then
+        unzip -p "$ZIPFILE" bin/fsck.erofs > $FSCK && chmod 755 $FSCK \
+            || abort "! Unable to extract fsck.erofs"
+    fi
+    out=$WORK/apex
+    rm -rf $out $WORK/payload.img
+    # TWRP's BusyBox unzip stops with "invalid zip magic" at the APK signing
+    # block after the entries, so its exit code is useless here: check the
+    # length against the listed size instead (fsck.erofs checks the rest).
+    want=$(unzip -l "$apex" 2>/dev/null | awk '$4 == "apex_payload.img" { print $1 }')
+    unzip -p "$apex" apex_payload.img > $WORK/payload.img 2>/dev/null
+    got=$(wc -c < $WORK/payload.img)
+    [ -n "$want" ] && [ "$got" = "$want" ] \
+        || abort "! Unable to read $name ($got of $want bytes)"
+    $FSCK --extract=$out --no-preserve --overwrite $WORK/payload.img >&2 \
+        || abort "! Unable to unpack $name"
+    rm -f $WORK/payload.img
+    for d in $out/*; do
+        case "${d##*/}" in
+            apex_manifest.pb|apex_manifest.json) ;;
+            priv-app|app)
+                for a in "$d"/*; do
+                    [ -d "$a" ] || continue
+                    dest=$WORK/src/system/product/${d##*/}/${a##*/}
+                    dest=${dest%%@*}
+                    rm -rf "$dest"
+                    mkdir -p "$dest" && cp -r "$a"/* "$dest"/ \
+                        || abort "! Unable to install ${a##*/}"
+                done
+                ;;
+            etc)
+                mkdir -p $WORK/src/system/product/etc
+                cp -r "$d"/* $WORK/src/system/product/etc/ \
+                    || abort "! Unable to install the config of $name"
+                ;;
+            *) abort "! $name has an unsupported ${d##*/}/" ;;
+        esac
+    done
+    rm -rf $out "$apex"
+    # Its Play Store update permission is for the APEX, which is gone
+    rm -f $WORK/src/system/product/etc/sysconfig/allowed_apex_${name%%.prodvic.apex}.xml \
+        $WORK/src/system/product/etc/sysconfig/allowed_apex_${name%.apex}.xml
+done
+rmdir $WORK/src/system/product/apex 2>/dev/null
+
+# MindTheGapps' installer with these changes:
+# - no "unzip -t" check (TWRP's unzip has no -t; the unpacking above read
+#   every file and checked its CRC)
+# - TMP is the folder unpacked above, so it isn't unpacked again in /tmp
+# - an empty ro.bionic.arch counts as arm
+# - the system partition is SYSTEM when the fstab names none
+# - cleaning up also removes $WORK
+sed -e 's|^if ! unzip -t "\$ZIP"; then$|if false; then # gts210wifi|' \
+    -e "s|^TMP=/tmp\$|TMP=$WORK/src # gts210wifi|" \
+    -e 's|^unzip -o "\$ZIP"$|: # gts210wifi: already unpacked|' \
+    -e 's|^CPU_ARCH=\$(getprop ro.bionic.arch)$|CPU_ARCH=$(getprop ro.bionic.arch); [ -z "$CPU_ARCH" ] \&\& CPU_ARCH=arm # gts210wifi|' \
+    -e "s|^SYSTEM_BLOCK=\\\$(find_block \"system\")\$|SYSTEM_BLOCK=\$(find_block \"system\"); [ -z \"\$SYSTEM_BLOCK\" ] \\&\\& SYSTEM_BLOCK=$SYSTEM_DEV # gts210wifi|" \
+    -e "s|^  rm \\\$TMP/toybox\$|  rm \$TMP/toybox; cd /; rm -rf $WORK # gts210wifi|" \
+    $WORK/src/META-INF/com/google/android/update-binary > $WORK/update-binary
+n=$(grep -c '# gts210wifi' $WORK/update-binary)
+[ "$n" = 6 ] || abort "! Unsupported MindTheGapps version (installer changed, $n of 6 lines found)"
+
+ui_print "- Running the MindTheGapps installer"
+ui_print ""
+sh $WORK/update-binary "$1" "$OUTFD" "$GAPPS"
+rc=$?
+cd /
+rm -rf $WORK
+[ $rc -eq 0 ] || exit $rc
+ui_print ""
+ui_print "- Done. Flash this zip again after a ROM update if Google apps"
+ui_print "  are gone."
+exit 0
